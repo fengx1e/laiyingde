@@ -581,7 +581,7 @@ public final class MainActivity extends Activity {
                 try {
                     startActivity(RestLiveUpdate.settings(this));
                 } catch (ActivityNotFoundException missing) {
-                    toast("请在系统设置 → 通知中打开来硬的的实时动态");
+                    toast("请在系统设置 → 通知中为「来硬的」打开实时动态");
                 }
             }
             case "appSettings" -> {

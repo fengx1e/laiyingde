@@ -283,15 +283,15 @@ final class CloudSync {
     }
 
     // Optional read only. Never record an error or schedule a retry on the backup channel.
-    JSONObject health(HealthHub.Query query, String expectedBase) throws GeneralSecurityException {
+    Result health(HealthHub.Query query, String expectedBase) throws GeneralSecurityException {
         if (!enabled()) return null;
         Credentials auth = credentials();
         if (!enabled() || !expectedBase.equals(base())) return null;
-        return healthBody(request("GET", query.path(), auth, null, 0, expectedBase));
+        return request("GET", query.path(), auth, null, 0, expectedBase);
     }
 
     static JSONObject healthBody(Result response) {
-        return response.code() == 200 && response.body().optBoolean("ok") ? response.body() : null;
+        return response != null && response.code() == 200 && response.body().optBoolean("ok") ? response.body() : null;
     }
 
     /** The changes ChatGPT queued. A 404 means the plugin predates ChatGPT writes. */

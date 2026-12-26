@@ -16,6 +16,10 @@
     <uses-permission android:name="android.permission.health.READ_WEIGHT" />
     <uses-permission android:name="android.permission.health.WRITE_EXERCISE" />
 
+    <queries>
+        <package android:name="com.bettermifitness.sync" />
+    </queries>
+
     <application android:allowBackup="false" android:fullBackupContent="false" android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="来硬的" android:theme="@style/AppTheme" android:supportsRtl="true">

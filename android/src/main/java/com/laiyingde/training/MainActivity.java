@@ -71,6 +71,7 @@ public final class MainActivity extends Activity {
     private PersonalData personal;
     private final java.util.concurrent.ExecutorService healthReads = java.util.concurrent.Executors.newSingleThreadExecutor();
     private volatile int healthGeneration;
+    private WorkoutHeartLink workoutHeart;
     private JSONObject recovery;
     private JSONObject app;
     private AppUpdates updates;
@@ -93,6 +94,7 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         training = Training.get(this);
         personal = new PersonalData(this);
+        workoutHeart = new WorkoutHeartLink(this);
         app = Backup.appInfo(this);
         Wire.put(app, "updateChannel", AppUpdates.CHANNEL);
         updates = new AppUpdates(this, app.optString("version"), () -> training.state.active(), stateJson -> {
@@ -144,6 +146,8 @@ public final class MainActivity extends Activity {
 
     @Override public void onStart() {
         super.onStart();
+        if (workoutHeart.refresh()) clearWorkoutHeartCache();
+        else if (ready && workoutHeart.local()) web.evaluateJavascript("window.LaiyingdeHealth?.refreshLocal?.()", null);
         training.observer = observer;
         training.updateLink();
         training.visibility(true);
@@ -268,7 +272,8 @@ public final class MainActivity extends Activity {
 
     @Override public void onDestroy() {
         if(heart!=null)heart.close();
-        healthReads.shutdownNow();
+        healthGeneration++;
+        healthReads.shutdown(); // Allow pending cache removal to finish.
         web.destroy();
         super.onDestroy();
     }
@@ -299,7 +304,8 @@ public final class MainActivity extends Activity {
         return Wire.object("templates", training.store.templates(), "history", history, "personal", personal.snapshot(),
                 "photos", photoList, "customMedia", customMediaList, "customMediaBusy", customMediaBusy,
                 "debug", (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0, "islandStatus", islandStatus, "backgroundStatus", backgroundStatus, "app", app,
-                "cloudSync", new CloudSync(this).snapshot(), "gptChanges", new GptChanges(this).snapshot(),
+                "cloudSync", new CloudSync(this).snapshot(), "workoutHeart", workoutHeart.snapshot(),
+                "gptChanges", new GptChanges(this).snapshot(),
                 "watchFinished", training.watchFinished(), "night", Training.night(this));
     }
 
@@ -401,7 +407,10 @@ public final class MainActivity extends Activity {
                 sendState();
             }
             case "deleteHistory" -> {
-                if (training.store.deleteHistory(command.getString("session"))) toast("训练记录已删除");
+                if (training.store.deleteHistory(command.getString("session"))) {
+                    clearWorkoutHeartCache();
+                    toast("训练记录已删除");
+                }
                 sendState();
             }
             case "health" -> {
@@ -448,6 +457,7 @@ public final class MainActivity extends Activity {
             case "saveGyms" -> { personal.saveGyms(command.getJSONObject("gyms")); sendState(); }
             case "setBodySex" -> { personal.saveBodySex(command.getString("sex")); sendState(); }
             case "healthRead" -> readHealth(command);
+            case "workoutHeart" -> toggleWorkoutHeart(command.optBoolean("enabled"));
             case "healthWeight" -> {
                 String today = HealthHub.today().toString();
                 if (recovery != null && new CloudSync(this).enabled() && today.equals(recovery.optString("day"))
@@ -479,7 +489,13 @@ public final class MainActivity extends Activity {
                 }
                 sendState();
             }
-            case "cloudSyncClear" -> { new CloudSync(this).clear(this); resetHealth(); sendState(); toast("已关闭同步并清除本机凭证"); }
+            case "cloudSyncClear" -> {
+                new CloudSync(this).clear(this);
+                if (workoutHeart.site()) workoutHeart.disable();
+                clearWorkoutHeartCache();
+                sendState();
+                toast("已关闭同步并清除本机凭证");
+            }
             case "exportData" -> createDocument("application/json", "来硬的-备份-" + stamp() + ".json", EXPORT_DATA);
             case "importData" -> selectBackup();
             case "saveTemplate" -> { training.store.saveTemplate(Templates.parse(command.getJSONObject("template"), false)); sendState(); }
@@ -641,10 +657,36 @@ public final class MainActivity extends Activity {
         web.evaluateJavascript("window.LaiyingdeHealth?.reset()", null);
     }
 
+    private void clearWorkoutHeartCache() {
+        resetHealth();
+        healthReads.execute(workoutHeart::clear);
+    }
+
+    private boolean siteReady(CloudSync sync) {
+        return !app.optBoolean("localOnly") && sync.enabled() && sync.hasToken() && sync.hasKey();
+    }
+
+    private void toggleWorkoutHeart(boolean enabled) {
+        if (!enabled) {
+            workoutHeart.disable();
+            clearWorkoutHeartCache();
+        } else {
+            try {
+                if (!workoutHeart.begin(this, siteReady(new CloudSync(this)))) {
+                    toast("请安装支持直连的健康中枢，或连接二合一私有站点");
+                }
+            } catch (ActivityNotFoundException | SecurityException unavailable) {
+                toast("请更新健康中枢后重试");
+            }
+        }
+        sendState();
+    }
+
     private void readHealth(JSONObject command) throws JSONException {
         CloudSync sync = new CloudSync(this);
-        if (!sync.enabled() || !sync.hasToken() || !sync.hasKey()) return;
         String session = command.optString("session");
+        boolean local = !session.isEmpty() && workoutHeart.local();
+        if (!local && (!siteReady(sync) || (!session.isEmpty() && !workoutHeart.site()))) return;
         Workout record = session.isEmpty() ? null : training.store.historyEntry(session);
         if (!session.isEmpty() && record == null) return;
         HealthHub.Query query = record == null ? HealthHub.recovery(HealthHub.today())
@@ -653,14 +695,28 @@ public final class MainActivity extends Activity {
         String base = sync.base();
         healthReads.execute(() -> {
             if (generation != healthGeneration) return;
-            JSONObject response;
-            try { response = sync.health(query, base); }
-            catch (GeneralSecurityException | RuntimeException unavailable) { response = null; }
-            JSONObject data = query.extract(response);
+            JSONObject resolved = null;
+            try {
+                if (local) {
+                    resolved = workoutHeart.readLocal(query);
+                } else {
+                    CloudSync.Result response = sync.health(query, base);
+                    if (record != null && response != null && response.code() == 0) {
+                        resolved = workoutHeart.cached(query);
+                    } else {
+                        resolved = query.extract(CloudSync.healthBody(response));
+                    }
+                }
+            } catch (GeneralSecurityException | RuntimeException unavailable) { /* Optional read. */ }
+            if (generation != healthGeneration) return;
+            JSONObject data = resolved == null ? new JSONObject() : resolved;
+            if (record != null && !data.optBoolean("cached")) workoutHeart.write(query, data);
+            String script = "window.LaiyingdeHealth?.receive(" + id + "," + data + ")";
             runOnUiThread(() -> {
-                if (isDestroyed() || isFinishing() || generation != healthGeneration || !sync.enabled()) return;
+                if (isDestroyed() || isFinishing() || generation != healthGeneration) return;
+                if (local ? !workoutHeart.local() : !sync.enabled()) return;
                 if (session.isEmpty()) recovery = data;
-                web.evaluateJavascript("window.LaiyingdeHealth?.receive(" + id + "," + data + ")", null);
+                web.evaluateJavascript(script, null);
             });
         });
     }
@@ -678,7 +734,8 @@ public final class MainActivity extends Activity {
             toast("无法安全保存凭证");
             return false;
         }
-        resetHealth();
+        if (workoutHeart.site() && !siteReady(sync)) workoutHeart.disable();
+        clearWorkoutHeartCache();
         if (sync.enabled()) {
             sync.markDirty(System.currentTimeMillis());
             CloudSync.schedule(this, 0);
@@ -1149,6 +1206,15 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == WorkoutHeartLink.REQUEST) {
+            if (result == RESULT_OK && workoutHeart.accept(data)) {
+                clearWorkoutHeartCache();
+            } else {
+                toast("未连接健康中枢");
+            }
+            sendState();
+            return;
+        }
         byte[] image = request == SAVE_IMAGE ? pendingImage : null;
         if(request==READ_CSV||request==WRITE_CSV){
             String text=pendingCsv;

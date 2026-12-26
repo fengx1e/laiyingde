@@ -23,129 +23,277 @@
         (en() ? 'Import weight ' : '导入今日体重 ') + data.kg + ' kg</button>' : '');
   }
 
-  // The server also returns warm-up/recovery padding. Only actual session samples belong on this axis.
-  function timeline(samples, start, end) {
-    const rows = samples.filter(([ts]) => ts >= start && ts <= end);
-    const steps = rows.slice(1).map(([ts], i) => ts - rows[i][0]).sort((a,b) => a - b);
-    const middle = Math.floor(steps.length / 2);
-    const interval = steps.length ? (steps[middle] + steps[(steps.length - 1) >> 1]) / 2 : null;
-    const limit = Math.min(90, Math.max(5, 1.5 * (interval || 60)));
-    const gaps = [], runs = [];
-    let prev = start;
-    for (const point of rows) {
-      if (point[0] - prev > limit) gaps.push([prev, point[0]]);
-      if (!runs.length || point[0] - prev > limit) runs.push([]);
-      runs[runs.length - 1].push(point);
-      prev = point[0];
+  const precise = sec => date(sec * 1000).slice(11, 19);
+  const caption = (chinese, english) => en() ? english : chinese;
+  // Older backup writers used epoch seconds or milliseconds for these fields.
+  function legacyTime(value) {
+    if (!Number.isSafeInteger(value) || value <= 0) return null;
+    return value > 1e12 ? value : value * 1000;
+  }
+  const lowerBound = (list, sec) => {
+    let lo = 0, hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (list[mid][0] < sec) lo = mid + 1;
+      else hi = mid;
     }
-    if (end - prev > limit) gaps.push([prev, end]);
-    return {rows, runs, gaps, interval, limit};
+    return lo;
+  };
+
+  // Epoch-second samples are sorted and de-duplicated by the native bridge.
+  function timeline(samples, start, end, sport) {
+    const rows = samples.slice(lowerBound(samples, start), lowerBound(samples, end + 1));
+    const steps = rows.slice(1).map(([ts], i) => ts - rows[i][0]).sort((a,b) => a-b);
+    const interval = steps.length ? (steps[steps.length >> 1] + steps[(steps.length - 1) >> 1]) / 2 : null;
+    const limit = sport ? 1 : Math.min(90, Math.max(5, 1.5 * (interval || 60)));
+    const gaps = [], runs = [];
+    let prev = start, sum = 0, peak = 0, min = 240;
+    for (const point of rows) {
+      const [ts, bpm] = point;
+      const split = ts - prev > limit;
+      if (split || (!runs.length && sport && ts > start)) gaps.push([prev, ts]);
+      if (!runs.length || split) runs.push([]);
+      runs[runs.length-1].push(point);
+      prev = ts;
+      min = Math.min(min, bpm);
+      peak = Math.max(peak, bpm);
+      sum += bpm;
+    }
+    if (end - prev > limit || (sport && end > prev)) gaps.push([prev, end]);
+    return {start, end, rows, runs, gaps, interval, min, peak, avg: rows.length ? Math.round(sum / rows.length) : null};
   }
 
-  function chart({samples}, rec) {
-    // No response (including legacy 404) is different from a successful read with no matching data.
-    if (!Array.isArray(samples)) return '';
-    const start = Math.floor(rec.startedAt / 1000), end = Math.floor(rec.endedAt / 1000);
-    const duration = end - start;
-    const title = en() ? 'Workout heart rate' : '全程心率';
-    const header = '<section class="card hub-chart tabular"><div class="hub-heading"><b>' + title + '</b>' +
-      '<span>' + clock(start) + ' – ' + clock(end) + '</span></div>';
-    const {rows, runs, gaps, interval, limit} = timeline(samples, start, end);
-    if (!rows.length || duration <= 0) return header + '<p>' + (en()
-      ? 'No matching heart rate. Check workout times and watch sync.'
-      : '本次训练时段缺少心率数据，请核对训练时间和手表同步状态。') + '</p></section>';
+  // Match only the completion second. The execution and recovery windows are
+  // separate observations and never substitute for the instantaneous BPM.
+  function setPoints(rec, samples) {
+    const points = [];
+    const done = new Set();
+    for (const g of [...(rec.kept || []), ...(rec.moves || [])]) {
+      (g.sets || []).forEach((row, i) => {
+        if (row[3] !== 1 || done.has(row[0])) return;
+        const id = row[0], mark = rec.marks?.[id] || {};
+        done.add(id);
+        const at = mark.at ?? legacyTime(mark.endedAt ?? mark.completedAt);
+        if (!Number.isSafeInteger(at) || at < rec.startedAt || at > rec.endedAt || at <= 0) return;
+        const t = at / 1000;
+        const seconds = ['time','weight_time','distance_time'].includes(g.log) && row[2] > 0 ? row[2] : 45;
+        const started = legacyTime(mark.startedAt);
+        const begin = started != null && started >= rec.startedAt && started <= at ? started / 1000 : t - seconds;
+        const index = lowerBound(samples, Math.floor(t));
+        const bpm = samples[index]?.[0] === Math.floor(t) ? samples[index][1] : null;
+        const active = samples.slice(lowerBound(samples, begin), lowerBound(samples, Math.floor(t) + 1));
+        const rest = samples.slice(lowerBound(samples, t + 45), lowerBound(samples, Math.floor(t + 90) + 1));
+        const peak = active.length ? active.reduce((m, p) => Math.max(m, p[1]), 0) : null;
+        const avg = active.length ? +(active.reduce((n, p) => n + p[1], 0) / active.length).toFixed(1) : null;
+        const after = rest.length ? rest.reduce((m, p) => Math.min(m, p[1]), 240) : null;
+        points.push({id, number:i+1, t, begin, bpm, peak, avg, after});
+      });
+    }
+    return {points:points.sort((a,b) => a.t-b.t), missing: done.size - points.length};
+  }
 
-    const rates = rows.map(p => p[1]);
-    const peak = rates.reduce((a,b) => Math.max(a,b));
-    const avg = Math.round(rates.reduce((a,b) => a+b, 0) / rates.length);
-    const min = rates.reduce((a,b) => Math.min(a,b));
+  // Separate blocks for alternating exercises. Never give the next exercise's
+  // first set to the previous one's 90-second recovery tail.
+  function slices(full, points, group, sport) {
+    const ids = new Set(group.sets.filter(r => r[3] === 1).map(r => r[0]));
+    const charts = [];
+    for (let i = 0; i < points.length; ) {
+      if (!ids.has(points[i].id)) { i++; continue; }
+      const first = i;
+      while (i < points.length && ids.has(points[i].id)) i++;
+      const from = Math.min(Math.floor(points[first].t), Math.max(full.start, Math.floor(points[first].begin),
+        first ? Math.floor(points[first-1].t)+1 : full.start));
+      const last = Math.floor(points[i-1].t);
+      const to = Math.max(last, Math.min(full.end, last+90, points[i] ? Math.floor(points[i].begin)-1 : full.end));
+      charts.push({span: timeline(full.rows, from, to, sport), points:points.slice(first, i)});
+    }
+    return {charts, missing:ids.size - charts.reduce((n,c) => n+c.points.length,0)};
+  }
+
+  const setLabel = p => caption('第 ' + p.number + ' 组', 'Set ' + p.number) + ' · ' + precise(p.t) +
+    caption(' 完成 · ', ' completed · ') + (p.bpm == null ? caption('心率缺失','No reading') : p.bpm + ' bpm');
+
+  function detail(p, index) {
+    const values = [];
+    if (p.peak == null) values.push(caption('执行时段心率缺失', 'No execution reading'));
+    else values.push(caption('平均 ', 'Average ') + p.avg, caption('峰值 ', 'Peak ') + p.peak);
+    if (p.after == null) values.push(caption('休息时段心率缺失', 'No recovery reading'));
+    else {
+      values.push(caption('休息约 60 秒 ', 'After ~60s ') + p.after);
+      if (p.peak != null) values.push((p.peak >= p.after ? caption('回落 ', 'Drop ') : caption('上升 ', 'Rise ')) +
+        Math.abs(p.peak-p.after) + ' bpm');
+    }
+    return '<div data-hr-detail="' + index + '"' + (index ? ' hidden' : '') + '><b>' + setLabel(p) +
+      '</b><div>' + values.join(' · ') + '</div></div>';
+  }
+
+  function chart(span, points, id, sport) {
+    const {start, end, rows, runs, gaps, interval, min, peak, avg} = span;
+    const duration = Math.max(1,end - start);
+    const exercise = !!points.length;
+    const title = exercise ? caption('动作心率','Exercise heart rate') : caption('全程心率','Workout heart rate');
+    const range = (exercise ? precise : clock);
+    const header = '<section class="' + (exercise ? 'hub-exercise' : 'card') + ' hub-chart tabular">' +
+      '<div class="hub-heading"><b>' + title + '</b><span>' + range(start) + ' – ' + range(end) + '</span></div>';
     const bottom = Math.min(75, min - 6), top = Math.max(160, peak + 8);
-    const x = t => +(29 + (t - start) / duration * 285).toFixed(2);
+    const x = t => +(29 + (Math.min(t,end) - start) / duration * 285).toFixed(2);
     const y = bpm => +(122 - (bpm - bottom) / (top - bottom) * 114).toFixed(2);
     const grid = [30,60,90,120,150,180,210,240].filter(bpm => bpm > bottom && bpm <= top)
       .map(bpm => '<text x="22" y="' + (y(bpm)+3.5) + '" text-anchor="end">' + bpm + '</text>' +
         '<path d="M29 ' + y(bpm) + 'H314" stroke="currentColor" stroke-opacity=".43" stroke-dasharray="4 4"/>').join('');
-    const ticks = duration < 240 ? [0, .5, 1] : [0, .25, .5, .75, 1];
+    const ticks = end === start ? [0] : duration < 240 ? [0, .5, 1] : [0, .25, .5, .75, 1];
     const labels = ticks.map(f => {
       const t = start + duration * f;
       return '<text x="' + x(t) + '" y="141" text-anchor="' + (f === 0 ? 'start' : f === 1 ? 'end' : 'middle') +
         '">' + date(t * 1000).slice(11, duration < 240 ? 19 : 16) + '</text>';
     }).join('');
     const bands = gaps.map(([a,b]) => '<rect class="hub-gap" x="' + x(a) + '" width="' + (x(b)-x(a)).toFixed(2) +
-      '" y="6" height="117" fill="url(#hub-hatch)"/>').join('');
+      '" y="6" height="117" fill="url(#hub-hatch-' + id + ')"/>').join('');
     const lines = runs.map(run => run.length === 1
       ? '<circle cx="' + x(run[0][0]) + '" cy="' + y(run[0][1]) + '" r="2.4" fill="var(--accent)"/>'
       : '<polyline points="' + run.map(([t,bpm]) => x(t) + ',' + y(bpm)).join(' ') +
-        '" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>').join('');
-
-    const done = [...(rec.moves || []), ...(rec.kept || [])].flatMap(g =>
-      g.sets.filter(row => row[3] === 1).map(row => ({
-        t: rec.marks?.[row[0]]?.at / 1000,
-        seconds: ['time','weight_time','distance_time'].includes(g.log) && row[2] > 0 ? row[2] : 45
-      })));
-    const times = done.filter(({t}) => t >= start && t <= rec.endedAt / 1000);
-    let missing = 0;
-    const dots = times.map(({t, seconds}) => {
-      let lo = 0, hi = rows.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (rows[mid][0] <= t) lo = mid + 1;
-        else hi = mid;
-      }
-      const a = rows[lo - 1], b = rows[lo];
-      // Locate the marker on the drawn line only when the execution window had a reading.
-      let cy;
-      if (a && t - a[0] < 1) cy = y(a[1]);
-      else if (a && b && t - a[0] <= seconds && b[0] - a[0] <= limit)
-        cy = y(a[1] + (b[1] - a[1]) * (t - a[0]) / (b[0] - a[0]));
-      if (cy == null) missing++;
-      return '<circle cx="' + x(Math.min(t,end)) + '" cy="' + (cy ?? 123) + '" r="3.4"' +
-        (cy == null ? ' fill="var(--surface)" stroke="var(--muted)"' : '') + '><title>' + clock(t) + '</title></circle>';
-    }).join('');
-    const label = (en() ? 'Average ' : '平均 ') + avg + (en() ? ' · Peak ' : ' · 峰值 ') + peak + ' bpm';
-    const density = rows.length + (en() ? ' samples' : ' 个采样点') +
-      (interval ? (en() ? ' · Median interval ' + interval + 's' : ' · 间隔中位数 ' + interval + ' 秒') : '');
+        '" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>').join('');
+    const dots = points.map((p, i) => '<g data-hr-marker="' + i + '" data-x="' + x(p.t) + '" class="' +
+      (i ? '' : 'is-selected') + '"><title>' + setLabel(p) + '</title><path d="M' + x(p.t) +
+      ' 6V123" stroke-dasharray="3 3"/><circle cx="' + x(p.t) + '" cy="' + (p.bpm == null ? 123 : y(p.bpm)) +
+      '" r="3.8" class="' + (p.bpm == null ? 'is-missing' : '') + '"/></g>').join('');
+    const summary = avg == null ? caption('该时段心率缺失','No readings for this interval') :
+      caption('平均 ', 'Average ') + avg + caption(' · 峰值 ', ' · Peak ') + peak + ' bpm';
+    const density = rows.length + caption(' 个采样点',' samples') +
+      (interval ? caption(' · 间隔中位数 ' + interval + ' 秒', ' · Median interval ' + interval + 's') : '');
     const notes = [];
-    if (gaps.length) {
-      const range = ([a,b]) => [a,b].map(t => date(t*1000).slice(11, a % 60 || b % 60 ? 19 : 16)).join('–');
-      notes.push((en() ? 'Missing HR · ' : '心率缺失 · ') + gaps.slice(0,2).map(range).join(' / ') +
-        (gaps.length > 2 ? (en() ? ' (' + gaps.length + ' gaps)' : ' 等 ' + gaps.length + ' 段') : ''));
+    if (gaps.length && rows.length) {
+      const format = ([a,b]) => [a,b].map(t => date(t*1000).slice(11, a % 60 || b % 60 ? 19 : 16)).join('–');
+      notes.push(caption('心率缺失 · ', 'Missing HR · ') + gaps.slice(0,2).map(format).join(' / ') +
+        (gaps.length > 2 ? caption(' 等 ' + gaps.length + ' 段', ' (' + gaps.length + ' gaps)') : ''));
     }
-    if (missing) notes.push(en() ? '○ No matching HR for ' + missing + ' sets' : '○ 有 ' + missing + ' 组完成时未匹配到心率');
-    if (done.length > times.length) notes.push(en() ? 'Missing set times: ' + (done.length - times.length)
-      : (done.length - times.length) + ' 组缺少有效完成时间');
-    return header + '<div class="hub-stats">' + label + '</div>' +
-      '<svg viewBox="0 0 320 148" role="img" aria-label="' + title + ' · ' + label + '">' +
-      '<defs><pattern id="hub-hatch" width="6" height="6" patternUnits="userSpaceOnUse">' +
+    const controls = exercise ? '<div class="hub-set-picker">' + points.map((p,i) =>
+      '<button type="button" aria-pressed="' + (i === 0) + '" data-hr-pick="' + i + '">#' + p.number +
+      ' · ' + precise(p.t) + '</button>').join('') + '</div>' : '';
+    return header + (exercise ? '<div class="hub-set-focus" aria-live="polite">' + points.map(detail).join('') +
+      '</div>' : '<div class="hub-stats">' + summary + '</div>') +
+      '<svg viewBox="0 0 320 148" role="img" aria-label="' + title + ' · ' + summary + '">' +
+      '<defs><pattern id="hub-hatch-' + id + '" width="6" height="6" patternUnits="userSpaceOnUse">' +
       '<path d="M0 6L6 0" stroke="currentColor" stroke-opacity=".3"/></pattern></defs>' + bands + grid + labels +
-      '<path d="M29 123H314" stroke="var(--border-strong)"/>' + lines +
-      '<g fill="var(--ink-strong)" stroke="var(--surface)" stroke-width="1.3">' + dots + '</g></svg>' +
-      '<div class="hub-caption"><span>' + density + '</span>' +
-      (times.length > missing ? '<span>' + (en() ? '● Set completed' : '● 完成组') + '</span>' : '') + '</div>' +
+      '<path d="M29 123H314" stroke="var(--border-strong)"/>' + lines + dots + '</svg>' + controls +
+      (!exercise ? '<div class="hub-caption"><span>' + density + '</span><span>' +
+        (sport ? caption('小米运动明细','Mi workout') : caption('全天心率','Daily HR')) + '</span></div>' : '') +
       (notes.length ? '<p>' + notes.join('<br>') + '</p>' : '') + '</section>';
   }
 
-  function slot(model, send, record) {
-    if (!model.cloudSync?.enabled || model.app?.localOnly) return '';
-    const kind = record ? 'chart' : 'recovery';
-    const key = record ? [record.session, record.startedAt, record.endedAt].join('/') : date(Date.now()).slice(0, 10);
-    let item = slots.get(kind);
-    if (!item || item.key !== key || Date.now() - item.created > 300000) {
-      item = {id: ++serial, key, created: Date.now(), data: {}};
-      slots.set(kind, item);
-      send('healthRead', {session: record?.session || '', requestId: item.id});
+  function selectPoint(event) {
+    const section = event.target.closest?.('.hub-exercise');
+    if (!section) return;
+    const button = event.target.closest('[data-hr-pick]');
+    const markers = Array.from(section.querySelectorAll('[data-hr-marker]'));
+    let selected = button ? Number(button.dataset.hrPick) : -1;
+    const svg = event.target.closest('svg');
+    if (svg && markers.length) {
+      const bounds = svg.getBoundingClientRect();
+      if (!bounds.width) return;
+      const x = 320 * (event.clientX - bounds.left) / bounds.width;
+      selected = markers.reduce((best, m, i) => Math.abs(+m.dataset.x - x) <
+        Math.abs(+markers[best].dataset.x - x) ? i : best, 0);
     }
-    const measurements = model.personal?.measurements;
-    item.html = () => record ? chart(item.data, record) : recovery(item.data, measurements);
-    return '<div class="hub-' + kind + '-slot" id="hub-' + item.id + '">' + item.html() + '</div>';
+    if (!markers[selected]) return;
+    markers.forEach((m,i) => m.classList.toggle('is-selected', i === selected));
+    section.querySelectorAll('[data-hr-detail]').forEach((m,i) => { m.hidden = i !== selected; });
+    section.querySelectorAll('[data-hr-pick]').forEach((m,i) => {
+      m.setAttribute('aria-pressed', String(i === selected));
+      if (i === selected) {
+        const list = m.parentElement;
+        list.scrollLeft += m.getBoundingClientRect().left - list.getBoundingClientRect().left -
+          (list.clientWidth - m.offsetWidth) / 2;
+      }
+    });
+  }
+  root.document?.addEventListener?.('click', selectPoint);
+
+  function render(item) {
+    item.overview = '';
+    item.actions = [];
+    if (!item.record) {
+      item.overview = recovery(item.data, item.measurements);
+      return;
+    }
+    const {samples, sport} = item.data;
+    if (!Array.isArray(samples) || !samples.length) return;
+    const rec = item.record;
+    const start = Math.floor(rec.startedAt/1000), end = Math.floor(rec.endedAt/1000);
+    if (end <= start) return;
+    const full = timeline(samples, start, end, sport);
+    if (!full.rows.length) return;
+    const {points, missing} = setPoints(rec, sport ? full.rows : samples);
+    item.overview = chart(full, [], item.id + '-all', sport);
+    if (item.data.cached) item.overview += '<div class="hub-time-note">' + caption(
+      '暂时无法更新，显示上次同步的心率。', 'Unable to refresh. Showing the last synced readings.') + '</div>';
+    if (missing) item.overview += '<div class="hub-time-note">' + caption(
+      missing + ' 组缺少有效完成时间，无法定位到动作。', missing + ' sets have no recorded completion time.') + '</div>';
+    if (!points.length) return;
+    item.actions = item.groups.map((g, index) => {
+      const part = slices(full, points, g, sport);
+      return part.charts.map(({span,points:marks}, n) => chart(span, marks,
+        item.id + '-' + index + '-' + n, sport)).join('') + (part.missing ?
+          '<div class="hub-time-note">' + caption(part.missing + ' 组未记录完成时间',
+            part.missing + ' sets without a completion time') + '</div>' : '');
+    });
+  }
+
+  function slot(model, send, record, groups) {
+    const kind = record ? 'chart' : 'recovery';
+    const site = model.cloudSync?.enabled && !model.app?.localOnly;
+    const source = record ? model.workoutHeart?.source : 'site';
+    const enabled = source === 'local' ? model.workoutHeart?.local : source === 'site' && site;
+    if (!enabled) { slots.delete(kind); return ''; }
+    const key = record ? [source,record.session,record.startedAt,record.endedAt].join('/') : date(Date.now()).slice(0, 10);
+    let item = slots.get(kind);
+    const fresh = !item || item.key !== key || Date.now() - item.created > 300000 ||
+      (source === 'local' && !root.document?.getElementById('hub-' + item.id));
+    if (fresh) {
+      item = {id: ++serial, key, source, send, created: Date.now(), data: {}};
+      slots.set(kind, item);
+    }
+    item.record = record;
+    item.groups = groups || (record ? [...(record.kept || []), ...(record.moves || [])] : []);
+    item.measurements = model.personal?.measurements;
+    render(item);
+    if (fresh) send('healthRead', {session: record?.session || '', requestId: item.id});
+    return '<div class="hub-' + kind + '-slot" id="hub-' + item.id + '">' + item.overview + '</div>';
+  }
+
+  function exerciseSlot(record, index) {
+    const item = slots.get('chart');
+    if (!item || item.record !== record) return '';
+    return '<div class="hub-exercise-slot" id="hub-' + item.id + '-ex-' + index + '">' +
+      (item.actions[index] || '') + '</div>';
   }
 
   function receive(id, data) {
     const item = [...slots.values()].find(v => v.id === id);
     if (!item) return;
-    item.data = data;
+    item.data = data || {};
+    render(item);
     const node = root.document.getElementById('hub-' + id);
-    if (node) node.innerHTML = item.html();
+    if (!node) return;
+    node.innerHTML = item.overview;
+    item.groups.forEach((_, i) => {
+      const target = root.document.getElementById('hub-' + id + '-ex-' + i);
+      if (target && target !== node) target.innerHTML = item.actions[i] || '';
+    });
   }
-  root.LaiyingdeHealth = {slot, receive, reset: () => slots.clear()};
+
+  function reset() {
+    slots.clear();
+    root.document?.querySelectorAll?.('.hub-chart-slot,.hub-exercise-slot,.hub-recovery-slot')
+      .forEach(node => node.replaceChildren());
+  }
+  // Returning from a manual sync in the hub should refresh the open record,
+  // including a previously empty result, without waiting for the normal TTL.
+  function refreshLocal() {
+    const item = slots.get('chart');
+    if (item?.source !== 'local' || !root.document?.getElementById('hub-' + item.id)) return;
+    item.created = Date.now();
+    item.send('healthRead', {session:item.record.session, requestId:item.id});
+  }
+  root.LaiyingdeHealth = {slot, exerciseSlot, receive, reset, refreshLocal};
 })(typeof window === 'undefined' ? globalThis : window);

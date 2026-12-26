@@ -10,6 +10,29 @@ import java.time.LocalDate;
 import static org.junit.Assert.*;
 
 public class HealthHubTest {
+    @Test public void sportDetailsDoNotBorrowDailyOrAdjoiningReadingsAndNeverLeaveTheWorkout() throws Exception {
+        long t = Instant.parse("2025-12-07T16:00:00Z").getEpochSecond();
+        HealthHub.Query q = HealthHub.workout((t-100)*1000, (t+100)*1000);
+        JSONObject day = Wire.object("date","2025-12-07","heartRate",
+                Wire.object("samples",new JSONArray().put(new JSONArray().put(t).put(201))));
+        JSONArray records = new JSONArray();
+        JSONObject data = Wire.object("days",new JSONArray().put(day),"workoutHeartRate",records);
+        assertTrue(q.extract(data).getBoolean("sport"));
+        assertEquals(0,q.extract(data).getJSONArray("samples").length());
+        for (int[] bounds : new int[][]{{-150,-100},{-85,-30},{20,180},{100,101}}) {
+            JSONArray points = new JSONArray();
+            for (int dt : new int[]{-100, -85, 0, 10, 25, 100, 110})
+                points.put(new JSONArray().put(t+dt).put(110));
+            records.put(Wire.object("startEpochSec",t+bounds[0],"endEpochSec",t+bounds[1],"samples",points));
+        }
+        JSONArray rows = q.extract(data).getJSONArray("samples");
+        assertEquals(3, rows.length());
+        assertEquals(t-85, rows.getJSONArray(0).getLong(0));
+        assertEquals(t+25, rows.getJSONArray(1).getLong(0));
+        assertEquals(t+100, rows.getJSONArray(2).getLong(0));
+        assertFalse(HealthHub.recovery(LocalDate.parse("2025-12-07")).extract(data).has("samples"));
+    }
+
     @Test public void healthReadIgnoresOldSiteWithoutReclassifyingNormalSync() {
         CloudSync.Result missing = CloudSync.classify(404, "");
         assertNull(CloudSync.healthBody(missing));

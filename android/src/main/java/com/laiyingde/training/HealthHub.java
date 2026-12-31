@@ -15,6 +15,9 @@ final class HealthHub {
     static LocalDate today() { return LocalDate.now(SHANGHAI); }
 
     record Query(LocalDate from, LocalDate to, long start, long end) {
+        long firstSecond() { return start + 60; }
+        long lastSecond() { return end - 120; }
+
         String path() {
             return CloudSync.HEALTH_PATH + "?from=" + from + "&to=" + to + "&include_hr=" + (end > 0);
         }
@@ -25,6 +28,20 @@ final class HealthHub {
             TreeMap<Long, Integer> samples = new TreeMap<>();
             TreeMap<String, Integer> rates = new TreeMap<>();
             JSONObject out = new JSONObject();
+            // Presence (including an empty list) identifies a sport-aware hub. A
+            // missing watch interval must never borrow a nearby daily observation.
+            if (end > 0 && response.has("workoutHeartRate")) {
+                JSONArray records = response.optJSONArray("workoutHeartRate");
+                if (records == null) return out;
+                for (int i = 0; i < records.length(); i++) {
+                    JSONObject record = records.optJSONObject(i);
+                    if (record == null) continue;
+                    long a = record.optLong("startEpochSec"), b = record.optLong("endEpochSec");
+                    if (a <= 0 || b <= a || b <= firstSecond() || a >= lastSecond()) continue;
+                    readSamples(record.optJSONArray("samples"), Math.max(firstSecond(), a), Math.min(lastSecond(), b), samples);
+                }
+                return chartData(samples, true);
+            }
             for (int i = 0; i < days.length(); i++) {
                 JSONObject day = days.optJSONObject(i);
                 if (day == null) continue;
@@ -33,14 +50,7 @@ final class HealthHub {
                 if (end > 0) {
                     JSONObject hr = day.optJSONObject("heartRate");
                     JSONArray rows = hr == null ? null : hr.optJSONArray("samples");
-                    if (rows == null) continue;
-                    for (int r = 0; r < rows.length(); r++) {
-                        JSONArray row = rows.optJSONArray(r);
-                        if (row == null) continue;
-                        long ts = row.optLong(0);
-                        int bpm = row.optInt(1);
-                        if (ts >= start && ts <= end && bpm >= 25 && bpm <= 240) samples.put(ts, bpm);
-                    }
+                    readSamples(rows, start, end, samples);
                 } else {
                     int rate = day.optInt("restingHeartRateBpm");
                     if (rate >= 25 && rate <= 240) rates.put(date, rate);
@@ -53,11 +63,8 @@ final class HealthHub {
                     if (kg >= 15 && kg <= 500) Wire.put(out, "kg", BodyRecords.value("weight", kg));
                 }
             }
-            if (end > 0) {
-                JSONArray rows = new JSONArray();
-                samples.forEach((ts, bpm) -> rows.put(new JSONArray().put(ts).put(bpm)));
-                Wire.put(out, "samples", rows);
-            } else if (rates.containsKey(to.toString())) {
+            if (end > 0) return chartData(samples, false);
+            if (rates.containsKey(to.toString())) {
                 int today = rates.get(to.toString());
                 Wire.put(out, "rhr", today);
                 if (rates.size() > 1) {
@@ -68,6 +75,24 @@ final class HealthHub {
             }
             return out;
         }
+    }
+
+    private static void readSamples(JSONArray rows, long from, long to, TreeMap<Long, Integer> samples) {
+        if (rows == null) return;
+        for (int r = 0; r < rows.length(); r++) {
+            JSONArray row = rows.optJSONArray(r);
+            if (row == null || !(row.opt(0) instanceof Number ts) || !(row.opt(1) instanceof Number rate)) continue;
+            long second = ts.longValue();
+            int bpm = rate.intValue();
+            if (ts.doubleValue() == second && rate.doubleValue() == bpm && second >= from && second <= to &&
+                    bpm >= 25 && bpm <= 240) samples.put(second, bpm);
+        }
+    }
+
+    static JSONObject chartData(TreeMap<Long, Integer> samples, boolean sport) {
+        JSONArray rows = new JSONArray();
+        samples.forEach((ts, bpm) -> rows.put(new JSONArray().put(ts).put(bpm)));
+        return Wire.object("samples", rows, "sport", sport);
     }
 
     static Query recovery(LocalDate today) { return new Query(today.minusDays(6), today, 0, 0); }

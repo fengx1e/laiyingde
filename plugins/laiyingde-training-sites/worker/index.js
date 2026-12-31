@@ -9,7 +9,7 @@ const instructions = '训练统计来自最近同步的来硬的备份。用户�
   '写入工具只把改动排进队列，来硬的手机端联网后才写入，写入并重新同步后查询工具才能看到。写入前先和用户确认内容；删除和整体替换必须得到用户明确同意。' +
   '多项改动或多日计划先 preview_changes，展示具体改动并获确认后 commit_changes。用 list_changes 查看改动是否已写入手机。' +
   '修改训练计划前先用 list_templates 读取；调整计划里动作的顺序时，把读到的动作按新顺序整体传给 save_template；调整计划之间的顺序用 order_templates。' +
-  '从其他 App 迁移记录时，用 search_exercises（可用 queries 一次查完）把对方的动作名对应到来硬的的 key：根据动作本身自己选最贴近的，不必逐个询问用户，' +
+  '从其他 App 迁移记录时，用 search_exercises（可用 queries 一次查完）将原动作名称匹配到「来硬的」动作 key：根据动作本身自己选最贴近的，不必逐个询问用户，' +
   '只有候选是明显不同的动作时才问；动作库里没有相近动作的才用 custom: true。批量补录前可先用 dryRun 校验，写入后告诉用户「原名 → 来硬的动作」的对应关系。';
 
 function json(body, status = 200) {

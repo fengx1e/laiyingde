@@ -1622,6 +1622,19 @@
       gptChangesHtml() + '</section>';
   }
 
+  function workoutHeartRow() {
+    const heart = ui.model.workoutHeart;
+    if (!heart) return '';
+    const site = ui.model.cloudSync?.enabled && !ui.model.app?.localOnly;
+    const local = heart.source ? heart.source === 'local' : heart.local;
+    const description = local ? '从本机健康中枢读取，关闭会清除心率缓存' :
+      site ? '从二合一私有站点读取，仅在匹配时显示' : '需安装支持直连的健康中枢，或连接二合一私有站点';
+    return '<button type="button" id="workout-heart-row" class="menu-row banter-row" ' +
+      'data-act="toggleWorkoutHeart" role="switch" aria-checked="' + !!heart.source + '">' +
+      '<span>显示训练心率<small>' + description + '</small></span>' +
+      '<span class="banter-switch" aria-hidden="true"></span></button>';
+  }
+
   /** The ChatGPT entry on the 我的 page: one line of status, details one tap away. */
   function cloudSyncRow() {
     const c = ui.model.cloudSync || {};
@@ -1702,7 +1715,7 @@
       '<button type="button" class="menu-row banter-row" data-act="toggleBanter" role="switch" aria-checked="' + (info.banter === true) + '">' +
         '<span>骚话模式<small>训练时开点玩笑，锁屏和分享照常</small></span>' +
         '<span class="banter-switch" aria-hidden="true"></span></button>' +
-      (app.localOnly ? '' : cloudSyncRow()) +
+      workoutHeartRow() + (app.localOnly ? '' : cloudSyncRow()) +
       T.html('profileUpdate') +
       menuRow('openAbout', '关于来硬的', app.version ? 'v' + app.version : '') + '</section></div>';
     if (previous) bodyEl.querySelector('.profile-root').scrollTop = scroll;
@@ -2512,7 +2525,12 @@
       const durMin = Math.max(1, Math.round(T.elapsed(rec) / 60000)), metric = trainingMetric([rec]);
       const groups = completedGroups(rec);
       const recMarks = rec.marks || {};
-      const bodyRows = groups.map(g => {
+      const setNumbers = new Map();
+      for (const move of [...(rec.kept || []), ...(rec.moves || [])]) {
+        (move.sets || []).forEach((row, index) => setNumbers.set(row[0], index + 1));
+      }
+      const heartOverview = window.LaiyingdeHealth?.slot(ui.model, bridgeSend, rec, groups) || '';
+      const bodyRows = groups.map((g, groupIndex) => {
         const meta = moveMeta(g);
         return (
           '<div class="card" style="padding:12px;">' +
@@ -2521,11 +2539,11 @@
               '<div class="ex-name">' + esc(g.name) + '</div>' +
             '</div>' +
             '<div class="detail-set-grid">' +
-              g.sets.map((s, idx) => {
+              g.sets.map(s => {
                 const mk = recMarks[s[0]] || {};
-                return '<div class="detail-set-pill tabular">#' + (idx + 1) + ' ' + esc(formatSetBrief(meta, s[1], s[2], mk.d || 0, mk.side || '')) + '</div>';
+                return '<div class="detail-set-pill tabular">#' + setNumbers.get(s[0]) + ' ' + esc(formatSetBrief(meta, s[1], s[2], mk.d || 0, mk.side || '')) + '</div>';
               }).join('') +
-            '</div>' +
+            '</div>' + (window.LaiyingdeHealth?.exerciseSlot?.(rec, groupIndex) || '') +
           '</div>'
         );
       }).join('') || '<div class="card" style="text-align:center;color:var(--muted);">本次无已完成组</div>';
@@ -2543,7 +2561,7 @@
             '<div><div class="cal-stat-label">完成组</div><div class="cal-stat-val tabular">' + c.done + '/' + c.total + '</div></div>' +
             '<div><div class="cal-stat-label">动作数</div><div class="cal-stat-val tabular">' + groups.length + ' 个</div></div>' +
           '</div>' +
-          '<div class="sheet-body">' + (window.LaiyingdeHealth?.slot(ui.model, bridgeSend, rec) || '') + T.html('record',rec) + bodyRows + '</div>' +
+          '<div class="sheet-body">' + heartOverview + T.html('record',rec) + bodyRows + '</div>' +
           '<button type="button" class="btn btn-primary btn-wide" data-act="insSummary" data-session="' + esc(rec.session) + '">训练小结与分享图</button>' +
           '<button type="button" class="btn btn-danger btn-wide" data-act="deleteHistory" data-session="' + esc(rec.session) + '">删除训练记录</button>' +
         '</div>';
@@ -2819,6 +2837,10 @@
       return;
     }
     if (act === 'cloudSyncClear') { bridgeSend('cloudSyncClear'); closeOverlay(); return; }
+    if (act === 'toggleWorkoutHeart') {
+      bridgeSend('workoutHeart', { enabled: !ui.model.workoutHeart?.source });
+      return;
+    }
     if (act === 'toggleBanter') {
       bridgeSend('saveBanter', { enabled: !ui.model.personal?.banter });
       return;
@@ -3915,6 +3937,8 @@
       if (sync) sync.outerHTML = cloudSyncCard();
       const row = document.getElementById('cloud-sync-row');
       if (row) row.outerHTML = cloudSyncRow();
+      const heart = document.getElementById('workout-heart-row');
+      if (heart) heart.outerHTML = workoutHeartRow();
       return;
     }
     // Nothing on the library page depends on the watch status: redrawing it would reset the list and restart GIFs.

@@ -2,7 +2,7 @@ const adminPath = '/manage/sync';
 
 function adminPage({ configured, key, revoked = false }) {
   const state = configured ? '已启用上传密钥' : '尚未启用上传密钥';
-  const issued = key ? '<section><h2>新的上传密钥</h2><p>此页面只显示一次。复制到来硬的的「上传密钥」。</p>' +
+  const issued = key ? '<section><h2>新的上传密钥</h2><p>此页面只显示一次。请将密钥复制到「来硬的」中的「上传密钥」栏。</p>' +
     '<label>上传密钥 <input type="text" spellcheck="false" autocomplete="off" readonly value="' + key +
     '"></label></section>' : '';
   return html('<main><h1>来硬的同步设置</h1><p>' + state + '</p>' +

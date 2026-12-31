@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import sync_release as s
 import publish_deltas as deltas
+import retain_downloads as retain
 
 
 def sample():
@@ -215,6 +216,101 @@ class ReleaseTest(unittest.TestCase):
         edit = api.call_args_list[-3].args[1]
         self.assertEqual(("gh-pages", "expected"), (edit["branch"], edit["sha"]))
         self.assertEqual(api.call_args_list[-2].args[0], s.GH + "/pages/builds")
+
+
+class RetentionTest(unittest.TestCase):
+    @patch.dict(s.os.environ, {"CNB_RELEASE_TOKEN": "fixture"})
+    @patch.object(s, "build_opener")
+    def test_cnb_pagination_and_empty_delete_response(self, opener):
+        request = opener.return_value.open
+        request.return_value.__enter__.return_value.read.return_value = b"[]"
+        self.assertEqual(retain.releases(), [])
+        self.assertTrue(request.call_args.args[0].full_url.startswith(s.CNB + "?page=1&"))
+        request.return_value.__enter__.return_value.read.return_value = b"OK"
+        s.api(s.CNB + "/123", method="DELETE")
+        self.assertEqual(request.call_args.args[0].get_method(), "DELETE")
+        with self.assertRaises(ValueError):
+            s.api(s.CNB + ".example/path")
+
+    def setUp(self):
+        self.gh = sample()
+        self.html = s.render(template(), s.packages(self.gh))
+        self.rows = [dict(tag_name=f"v0.6.{k}", id=str(k+10), published_at=f"2026-01-0{k+2}T00:00:00Z",
+                          draft=False, prerelease=False, is_latest=(k == 1),
+                          assets=[dict(name=a["name"], size=a["size"], hash_algo="sha256",
+                                       hash_value="a" * 64) for a in self.gh["assets"][:3]])
+                     for k in range(5)]
+        self.rows[1]["published_at"] = "2026-01-08T00:00:00Z"
+        self.removed = []
+
+    def api(self, url, data=None, method=None):
+        if url.startswith(s.CNB + "?"):
+            return list(self.rows)
+        if url == s.CNB + "/latest":
+            return next(r for r in self.rows if r["is_latest"])
+        if url == s.GH + "/releases/latest":
+            return self.gh
+        if url.startswith(s.GH + "/releases/tags/"):
+            return dict(self.gh, tag_name=url.split("/")[-1])
+        self.assertTrue(url.startswith(s.CNB + "/"))
+        row = next(r for r in self.rows if r["id"] == url.split("/")[-1])
+        if method:
+            self.assertEqual(method, "DELETE")
+            self.removed.append(row["tag_name"])
+            self.rows.remove(row)
+        return row
+
+    def execute(self, apply=True, extra=()):
+        with patch.object(s, "api", side_effect=self.api), patch.object(
+                retain, "published", return_value=(self.html, retain.linked_tags(self.html) | set(extra))):
+            retain.run(apply)
+
+    def test_keep_by_publication_time_dry_run_and_retry(self):
+        self.rows.extend([dict(self.rows[0], id="28", draft=True), dict(self.rows[0], id="29", prerelease=True)])
+        self.execute(False)
+        self.assertFalse(self.removed)
+        self.execute()
+        self.execute()
+        self.assertEqual(self.removed, ["v0.6.0", "v0.6.2"])
+        self.assertEqual(len(self.rows), 5)
+
+    def test_live_watch_link_defers_pruning(self):
+        self.execute(extra=["v0.6.0"])
+        self.assertEqual(self.removed, ["v0.6.2"])
+
+    def test_missing_backup_blocks_entire_plan(self):
+        self.rows[2]["assets"][0]["hash_value"] = "b"*64
+        with self.assertRaisesRegex(ValueError, "backup"):
+            self.execute()
+        self.assertFalse(self.removed)
+
+    def test_missing_delta_or_watch_blocks_pruning(self):
+        name = "LaiYingDe-Android-0.6.1-from-" + "a"*64 + ".lyd"
+        self.gh["assets"].append(dict(self.gh["assets"][0], name=name, size=123))
+        with self.assertRaisesRegex(ValueError, "incomplete CNB mirror"):
+            self.execute()
+        self.gh["assets"].pop()
+        self.rows[1]["assets"].pop(1)
+        with self.assertRaisesRegex(ValueError, "incomplete CNB mirror"):
+            self.execute()
+        self.assertFalse(self.removed)
+
+    def test_concurrent_release_change_blocks_deletion(self):
+        with patch.object(retain, "check_latest", side_effect=["before", "after"]):
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                self.execute()
+        self.assertFalse(self.removed)
+
+    def test_rehome_verified_wrist_without_changing_fallback(self):
+        new = sample()
+        new["tag_name"] = "v0.6.7"
+        new["assets"].pop(1)
+        with patch.object(s, "api", return_value=self.gh):
+            files = s.site_packages(new, self.html)
+            self.assertIn("/v0.6.7/LaiYingDe-Android-Watch-0.5.2.apk", files["wrist"]["mirror"])
+            self.assertEqual(files["wrist"]["source"], s.packages(self.gh)["wrist"]["source"])
+            with self.assertRaisesRegex(ValueError, "digest"):
+                s.site_packages(new, self.html.replace("a"*64, "c"*64))
 
 
 if __name__ == "__main__":

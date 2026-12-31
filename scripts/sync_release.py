@@ -32,7 +32,7 @@ class NoRedirect(HTTPRedirectHandler):
 def api(url, data=None, method=None):
     if url.startswith(GH + "/"):
         secret, accept = "GH_TOKEN", "application/vnd.github+json"
-    elif url == CNB or url.startswith(CNB + "/"):
+    elif url == CNB or url.startswith((CNB + "/", CNB + "?")):
         secret, accept = "CNB_RELEASE_TOKEN", "application/vnd.cnb.api+json"
     else:
         raise ValueError("Unexpected API address")
@@ -40,6 +40,9 @@ def api(url, data=None, method=None):
                "Authorization": "Bearer " + os.environ[secret]}
     body = json.dumps(data).encode() if data is not None else None
     with build_opener(NoRedirect).open(Request(url, body, headers, method=method), timeout=60) as r:
+        if method == "DELETE":
+            r.read()
+            return {}
         return json.loads(r.read().strip() or b"{}")
 
 
@@ -80,6 +83,29 @@ def packages(release):
                            sha256=digest[7:], source=f"{SOURCE}/download/{tag}/{filename}",
                            mirror=f"{MIRROR}/{tag}/{filename}")
     return result
+
+
+def site_packages(release, html):
+    """Carry a verified wrist APK forward when a phone release omits it.
+
+    The GitHub fallback stays at the original source. Move the CNB link with
+    the phone so pruning older releases won't strand the watch download.
+    """
+    files = packages(release)
+    if "wrist" in files:
+        return files
+    match = re.search(r'data-fallback="wrist" href="' + re.escape(SOURCE)
+                      + rf'/download/(v{VERSION})/({PACKAGES["wrist"]})"', html)
+    if not match:
+        raise ValueError("Missing verified GitHub wrist fallback")
+    tag, name, _ = match.groups()
+    old = api(f"{GH}/releases/tags/{tag}")
+    wrist = packages(old).get("wrist")
+    if (old["tag_name"] != tag or not wrist or wrist["name"] != name
+            or f'data-sha256="wrist">{wrist["sha256"]}<' not in html):
+        raise ValueError("Previous wrist APK does not match the published digest")
+    files["wrist"] = dict(wrist, mirror=f"{MIRROR}/{release['tag_name']}/{name}")
+    return files
 
 
 def patches(release, phone):
@@ -197,10 +223,10 @@ def live_matches(content):
 
 def run():
     release = api(GH + "/releases/latest")
-    files = packages(release)
     tag = release["tag_name"]
     page = api(GH + "/contents/index.html?ref=gh-pages")
     old = base64.b64decode(page["content"])
+    files = site_packages(release, old.decode())
     new = render(old.decode(), files).encode()
     scheduled = os.environ.get("GITHUB_EVENT_NAME") == "schedule"
     if scheduled and old == new and live_matches(new):
@@ -210,7 +236,7 @@ def run():
     print(f"Checking {tag}")
     sync(tag, files)
     current = api(GH + "/releases/latest")
-    if current["id"] != release["id"] or packages(current) != files:
+    if current["id"] != release["id"] or site_packages(current, old.decode()) != files:
         raise RuntimeError("Latest release changed while syncing, retry")
     if old != new:
         api(GH + "/contents/index.html",

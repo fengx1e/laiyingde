@@ -4,6 +4,11 @@ on:
   release:
     types: [published, released]
   workflow_dispatch:
+    inputs:
+      preview_only:
+        description: 'Only list CNB retention decisions (no writes)'
+        type: boolean
+        default: false
   schedule:
     - cron: '23 */12 * * *'
 
@@ -34,17 +39,31 @@ jobs:
             /scripts/test_sync_release.py
             /scripts/apk_delta.py
             /scripts/publish_deltas.py
+            /scripts/retain_downloads.py
             /scripts/VerifyDelta.java
             /android/src/open/java/com/laiyingde/training/ApkDelta.java
       - name: Test release selection and page updates
         run: python3 scripts/test_sync_release.py
       - name: Mirror, verify and publish latest stable release
+        if: ${{ !inputs.preview_only }}
         env:
           GH_TOKEN: ${{ github.token }}
           CNB_RELEASE_TOKEN: ${{ secrets.CNB_RELEASE_TOKEN }}
         run: python3 -u scripts/sync_release.py
       - name: Build, verify and mirror supported Android deltas
+        if: ${{ !inputs.preview_only }}
         env:
           GH_TOKEN: ${{ github.token }}
           CNB_RELEASE_TOKEN: ${{ secrets.CNB_RELEASE_TOKEN }}
         run: python3 -u scripts/publish_deltas.py
+      - name: Verify backups and retain the three latest CNB releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CNB_RELEASE_TOKEN: ${{ secrets.CNB_RELEASE_TOKEN }}
+          PREVIEW_ONLY: ${{ inputs.preview_only }}
+        run: |
+          if [ "$PREVIEW_ONLY" = true ]; then
+            python3 -u scripts/retain_downloads.py
+          else
+            python3 -u scripts/retain_downloads.py --apply
+          fi

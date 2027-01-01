@@ -15,8 +15,10 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler, urlopen
 REPO = "fengx1e/laiyingde"
 GH = f"https://api.github.com/repos/{REPO}"
 SOURCE = f"https://github.com/{REPO}/releases"
-CNB = "https://api.cnb.cool/laiyingde/downloads/-/releases"
-MIRROR = "https://cnb.cool/laiyingde/downloads/-/releases/download"
+LEGACY_CNB = "https://api.cnb.cool/laiyingde/downloads/-/releases"
+CNB = "https://api.cnb.cool/fengxie-apps/laiyingde/-/releases"
+LEGACY_MIRROR = "https://cnb.cool/laiyingde/downloads/-/releases/download"
+MIRROR = "https://cnb.cool/fengxie-apps/laiyingde/-/releases/download"
 SITE = "https://fengx1e.github.io/laiyingde/"
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
 PACKAGES = {"phone": rf"LaiYingDe-Android-({VERSION})\.apk",
@@ -30,9 +32,13 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def api(url, data=None, method=None):
+    if method == "DELETE":
+        raise ValueError("Release history is immutable")
     if url.startswith(GH + "/"):
         secret, accept = "GH_TOKEN", "application/vnd.github+json"
     elif url == CNB or url.startswith((CNB + "/", CNB + "?")):
+        secret, accept = "CNB_APPS_RELEASE_TOKEN", "application/vnd.cnb.api+json"
+    elif url == LEGACY_CNB or url.startswith((LEGACY_CNB + "/", LEGACY_CNB + "?")):
         secret, accept = "CNB_RELEASE_TOKEN", "application/vnd.cnb.api+json"
     else:
         raise ValueError("Unexpected API address")
@@ -40,9 +46,6 @@ def api(url, data=None, method=None):
                "Authorization": "Bearer " + os.environ[secret]}
     body = json.dumps(data).encode() if data is not None else None
     with build_opener(NoRedirect).open(Request(url, body, headers, method=method), timeout=60) as r:
-        if method == "DELETE":
-            r.read()
-            return {}
         return json.loads(r.read().strip() or b"{}")
 
 
@@ -142,6 +145,10 @@ def render(html, files):
         replace(fr'(data-sha256="{device}">)[^<]*', f["sha256"], 1)
         replace(fr'(data-file="{device}" href=")[^"]*', f["mirror"], 1 if device == "wrist" else 2)
         replace(fr'(data-fallback="{device}" href=")[^"]*', f["source"], 1)
+        # Current landing page also shows the exact file name and byte count.
+        if f'data-version="{device}">' in html and '</strong><small>' in html:
+            replace(fr'(data-version="{device}">[^<]*</span></strong><small>)[^<]*', f["name"], 1)
+            replace(fr'(data-size="{device}">[^<]*</span><small>)[^<]*', f"{size:,} 字节", 1)
     return html
 
 
@@ -166,29 +173,30 @@ def download(f, field, path=None):
     print(f"Verified {field} {f['name']} ({total} bytes)")
 
 
-def cnb_release(tag, files):
+def cnb_release(tag, files, endpoint=CNB):
     try:
-        release = api(f"{CNB}/tags/{tag}")
+        release = api(f"{endpoint}/tags/{tag}")
     except HTTPError as exc:
         if exc.code != 404:
             raise
         hashes = "\n".join(f"{f['sha256']}  {f['name']}" for f in files.values())
         platforms = "安卓手机、小米手表与安卓智能表" if "wrist" in files else "安卓手机与小米手表"
-        release = api(CNB, dict(tag_name=tag, target_commitish="main", make_latest="true",
+        release = api(endpoint, dict(tag_name=tag, target_commitish="main", make_latest="true",
                                 name=f"来硬的 {tag} · {platforms}",
-                                body=f"[安装指南]({SITE}) · [版本说明]({SOURCE}/tag/{tag})\n\n"
-                                     f"SHA-256\n\n~~~\n{hashes}\n~~~"))
+                                body=f"[官网](https://laiyingde.fengxie.top/) · [全部软件](https://fengxie.top/)\n\n"
+                                     f"[安装指南]({SITE}) · [版本说明]({SOURCE}/tag/{tag})\n\n"
+                                     f"## SHA-256\n\n~~~\n{hashes}\n~~~"))
     if release["tag_name"] != tag or release.get("draft") or release.get("prerelease"):
         raise ValueError("Unexpected CNB release")
     return release
 
 
-def upload(release, f, path):
-    prefix = f"{CNB}/{release['id']}"
+def upload(release, f, path, endpoint=CNB):
+    prefix = f"{endpoint}/{release['id']}"
     info = api(prefix + "/asset-upload-url",
                dict(asset_name=f["name"], size=f["size"], ttl=0, overwrite=False))
     dest = info["upload_url"]
-    verify = urljoin(CNB + "/", info["verify_url"])
+    verify = urljoin(endpoint + "/", info["verify_url"])
     if urlsplit(dest).scheme != "https" or not verify.startswith(prefix + "/asset-upload-confirmation/"):
         raise ValueError("Unexpected CNB upload response")
     # No API tokens or redirects on the pre-signed PUT. Never print signed URLs.
@@ -201,7 +209,15 @@ def upload(release, f, path):
 
 
 def sync(tag, files):
-    release = cnb_release(tag, files)
+    """Keep installed versions working. Neither path can publish the site alone."""
+    legacy = {key: dict(f, mirror=f"{LEGACY_MIRROR}/{tag}/{f['name']}")
+              for key, f in files.items()}
+    sync_one(tag, legacy, LEGACY_CNB)
+    sync_one(tag, files, CNB)
+
+
+def sync_one(tag, files, endpoint=CNB):
+    release = cnb_release(tag, files, endpoint)
     existing = {a["name"]: a for a in release.get("assets") or []}
     with tempfile.TemporaryDirectory() as directory:
         for f in files.values():
@@ -211,7 +227,7 @@ def sync(tag, files):
             else:
                 path = Path(directory) / f["name"]
                 download(f, "source", path)
-                upload(release, f, path)
+                upload(release, f, path, endpoint)
             download(f, "mirror")
 
 
@@ -272,5 +288,5 @@ if __name__ == "__main__":
             else:
                 print(type(exc).__name__)
             if attempt == 2:
-                raise SystemExit("Sync failed. Check the assets and CNB_RELEASE_TOKEN, then rerun.")
+                raise SystemExit("Sync failed. Check the assets and both CNB release secrets, then rerun.")
             time.sleep(45 * (attempt + 1))

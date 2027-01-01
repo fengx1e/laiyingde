@@ -29,7 +29,7 @@
 ## 发布与回归
 
 1. 发布新版本时同时提高安卓 versionCode 和三段式 versionName，保留包名与签名。更新说明写在 GitHub Release 正文前部。
-2. 在 `fengx1e/laiyingde` 建立稳定版本 `vX.Y.Z`，上传 `LaiYingDe-Android-X.Y.Z.apk`，确认 latest 的对应资产具有 GitHub 提供的 sha256 digest。在 CNB `laiyingde/downloads` 镜像相同标签、文件名和相同字节的包。无需维护额外的更新清单。
+2. 在 `fengx1e/laiyingde` 建立稳定版本 `vX.Y.Z`，上传 `LaiYingDe-Android-X.Y.Z.apk`，确认 latest 的对应资产具有 GitHub 提供的 sha256 digest。同步到 CNB `laiyingde/downloads` 和 `fengxie-apps/laiyingde`，保留相同的标签、文件名和字节。新构建的客户端从后者获取备用整包和增量包，旧客户端继续使用前者。无需维护额外的更新清单。
 3. 对两个渠道各运行 `:android:testDebugUnitTest :android:lintRelease :android:assembleRelease`，分别验签并用 aapt 核对权限。仅开源版可声明 REQUEST_INSTALL_PACKAGES。
 4. 使用鸿蒙预览构建步骤准备页面后，运行 `node harmony/test/updates.cjs`。测试模拟原生状态和更高版本，不触发真实下载或安装。
 5. 真机用两个不同版本码的同签名测试包复核计费网络、断网重试、切出恢复进度、安装来源授权、系统安装确认、数据保留与升级后清理。训练期间和应用在后台时不得自动启动安装器。

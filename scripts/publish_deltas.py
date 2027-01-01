@@ -86,6 +86,7 @@ def run():
         raise RuntimeError("Release changed before mirroring")
     files = sync.patches(current, phone)
     if files:
+        # Publish the same verified patches to both CNB repositories.
         sync.sync(current["tag_name"], files)
 
 

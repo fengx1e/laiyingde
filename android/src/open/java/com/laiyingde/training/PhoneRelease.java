@@ -62,7 +62,7 @@ final class PhoneRelease {
     String url(boolean alternate) { return url(alternate,false); }
 
     String url(boolean alternate, boolean delta) {
-        String root = alternate ? "https://cnb.cool/laiyingde/downloads/-/" : "https://github.com/" + REPO + "/";
+        String root = alternate ? "https://cnb.cool/fengxie-apps/laiyingde/-/" : "https://github.com/" + REPO + "/";
         return root + "releases/download/v" + version + "/LaiYingDe-Android-" + version + (delta ? "-from-" + baseHash + ".lyd" : ".apk");
     }
 

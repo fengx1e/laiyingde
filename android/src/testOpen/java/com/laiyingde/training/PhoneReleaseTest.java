@@ -31,7 +31,7 @@ public class PhoneReleaseTest {
     @Test public void restoreRetainsOnlyTheCorrectArtifactAndItsOfficialEndpoints() throws Exception {
         PhoneRelease r = PhoneRelease.restore(PhoneRelease.parse(release()).json().toString());
         assertEquals(URL,r.url(false));
-        assertEquals("https://cnb.cool/laiyingde/downloads/-/releases/download/v0.6.1/LaiYingDe-Android-0.6.1.apk",r.url(true));
+        assertEquals("https://cnb.cool/fengxie-apps/laiyingde/-/releases/download/v0.6.1/LaiYingDe-Android-0.6.1.apk",r.url(true));
         assertEquals(3,r.size);
         assertEquals(SHA,r.sha256);
         assertEquals("notes",r.notes);
@@ -70,7 +70,7 @@ public class PhoneReleaseTest {
             assertEquals(2,r.patchSize);
             assertEquals(url,r.url(false,true));
             assertEquals(URL,r.url(false,false));
-            assertTrue(r.url(true,true).startsWith("https://cnb.cool/laiyingde/downloads/-/"));
+            assertTrue(r.url(true,true).startsWith("https://cnb.cool/fengxie-apps/laiyingde/-/"));
             assertFalse(PhoneRelease.select(root,"0.6.1",base).hasPatch());
             patch.put("size",3);
             assertFalse(PhoneRelease.select(root,"0.6.0",base).hasPatch());

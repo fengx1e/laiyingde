@@ -5,14 +5,10 @@ on:
     types: [published, released]
   workflow_dispatch:
     inputs:
-      backfill_apps:
-        description: 'Copy only the three missing historical phone APKs to fengxie-apps (no Pages or retention)'
-        type: boolean
-        default: false
       preview_only:
-        description: 'Only list CNB retention decisions (no writes)'
+        description: 'Test and compare both CNB release inventories (no writes)'
         type: boolean
-        default: false
+        default: true
   schedule:
     - cron: '23 */12 * * *'
 
@@ -25,77 +21,12 @@ permissions:
   pages: write
 
 jobs:
-  backfill:
-    if: >-
-      github.repository == 'fengx1e/laiyingde' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' && inputs.backfill_apps && !inputs.preview_only
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: /scripts/sync_release.py
-      - name: Verify and fill missing historical phone packages only
-        env:
-          CNB_RELEASE_TOKEN: ${{ secrets.CNB_APPS_RELEASE_TOKEN }}
-        shell: bash
-        run: |
-          python3 -u - <<'PY'
-          import os
-          import sys
-          import tempfile
-          from pathlib import Path
-          sys.path.insert(0, "scripts")
-          import sync_release as client
-
-          client.CNB = "https://api.cnb.cool/fengxie-apps/laiyingde/-/releases"
-          source = "https://cnb.cool/laiyingde/downloads/-/releases/download"
-          target = "https://cnb.cool/fengxie-apps/laiyingde/-/releases/download"
-          packages = [
-              ("v0.6.3", 405376072, "329cf290837a6fec38e9ad44e8911c3779af83b880edff7299dda0746c245a64"),
-              ("v0.6.4", 405379144, "3292c0540f81134bc7661d6690089ed06dddf74dff06d0a0aff0f709700cf9ab"),
-              ("v0.6.6", 405396090, "7ea7d31251e4f9e2d9b82ba0086136720318aa35a7d5eb0828382be92886f4a3"),
-          ]
-
-          def fill(tag, size, digest):
-              name = f"LaiYingDe-Android-{tag[1:]}.apk"
-              data = dict(name=name, size=size, sha256=digest,
-                          source=f"{source}/{tag}/{name}", mirror=f"{target}/{tag}/{name}")
-              release = client.api(f"{client.CNB}/tags/{tag}")
-              if release["tag_name"] != tag or release.get("draft") or release.get("prerelease"):
-                  raise ValueError("Unexpected release")
-              assets = [a for a in release.get("assets") or [] if a["name"] == name]
-              if assets:
-                  if len(assets) != 1 or assets[0]["size"] != size:
-                      raise ValueError("Asset conflict")
-              else:
-                  with tempfile.TemporaryDirectory() as directory:
-                      path = Path(directory) / name
-                      client.download(data, "source", path)
-                      client.upload(release, data, path)
-              client.download(data, "mirror")
-
-          if not os.environ.get("CNB_RELEASE_TOKEN"):
-              sys.exit("Configure CNB_APPS_RELEASE_TOKEN for fengxie-apps/laiyingde")
-          for tag, size, digest in packages:
-              try:
-                  fill(tag, size, digest)
-              except Exception as exc:
-                  sys.exit(f"{tag} failed: {type(exc).__name__} {getattr(exc, 'code', '')}")
-          PY
-
   sync:
     if: >-
       github.repository == 'fengx1e/laiyingde' &&
-      !inputs.backfill_apps &&
       (github.event_name != 'release' || !github.event.release.prerelease)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Get trusted sync scripts from main
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -113,26 +44,23 @@ jobs:
             /android/src/open/java/com/laiyingde/training/ApkDelta.java
       - name: Test release selection and page updates
         run: python3 scripts/test_sync_release.py
-      - name: Mirror, verify and publish latest stable release
-        if: ${{ !inputs.preview_only }}
+      - name: Mirror stable packages to both CNB repositories before Pages
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.preview_only }}
         env:
           GH_TOKEN: ${{ github.token }}
+          CNB_APPS_RELEASE_TOKEN: ${{ secrets.CNB_APPS_RELEASE_TOKEN }}
           CNB_RELEASE_TOKEN: ${{ secrets.CNB_RELEASE_TOKEN }}
         run: python3 -u scripts/sync_release.py
-      - name: Build, verify and mirror supported Android deltas
-        if: ${{ !inputs.preview_only }}
+      - name: Build and verify deltas for both CNB repositories
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.preview_only }}
         env:
           GH_TOKEN: ${{ github.token }}
+          CNB_APPS_RELEASE_TOKEN: ${{ secrets.CNB_APPS_RELEASE_TOKEN }}
           CNB_RELEASE_TOKEN: ${{ secrets.CNB_RELEASE_TOKEN }}
         run: python3 -u scripts/publish_deltas.py
-      - name: Verify backups and retain the three latest CNB releases
+      - name: Compare both CNB inventories and latest GitHub assets (read only)
         env:
           GH_TOKEN: ${{ github.token }}
+          CNB_APPS_RELEASE_TOKEN: ${{ secrets.CNB_APPS_RELEASE_TOKEN }}
           CNB_RELEASE_TOKEN: ${{ secrets.CNB_RELEASE_TOKEN }}
-          PREVIEW_ONLY: ${{ inputs.preview_only }}
-        run: |
-          if [ "$PREVIEW_ONLY" = true ]; then
-            python3 -u scripts/retain_downloads.py
-          else
-            python3 -u scripts/retain_downloads.py --apply
-          fi
+        run: python3 -u scripts/retain_downloads.py

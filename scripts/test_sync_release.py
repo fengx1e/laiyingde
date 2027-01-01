@@ -141,7 +141,7 @@ class ReleaseTest(unittest.TestCase):
         release["assets"].pop(1)
         files = s.packages(release)
         api.return_value = dict(tag_name="v0.6.1", id="23", assets=[files["phone"]])
-        s.sync("v0.6.1", files)
+        s.sync_one("v0.6.1", files)
         upload.assert_called_once()
         self.assertEqual(files["vela"], upload.call_args.args[1])
         self.assertEqual([(files["phone"], "mirror"), (files["vela"], "source"),
@@ -155,14 +155,14 @@ class ReleaseTest(unittest.TestCase):
         release = dict(tag_name="v0.6.1", id="23", assets=[phone, files["vela"]])
         api.return_value = release
         with patch.object(s, "upload") as upload:
-            s.sync("v0.6.1", files)
+            s.sync_one("v0.6.1", files)
             upload.assert_called_once()
             self.assertEqual(upload.call_args.args[1], files["wrist"])
             self.assertEqual(["mirror", "mirror", "source", "mirror"],
                              [c.args[1] for c in download.call_args_list])
             release["assets"] = [dict(phone, size=12)]
             with self.assertRaises(ValueError):
-                s.sync("v0.6.1", files)
+                s.sync_one("v0.6.1", files)
             upload.assert_called_once()
 
     @patch.object(s, "api")
@@ -218,93 +218,71 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(api.call_args_list[-2].args[0], s.GH + "/pages/builds")
 
 
-class RetentionTest(unittest.TestCase):
-    @patch.dict(s.os.environ, {"CNB_RELEASE_TOKEN": "fixture"})
+    @patch.object(s, "sync_one")
+    def test_dual_target(self, send):
+        for key in ("full", "delta"):
+            send.reset_mock()
+            files = s.packages(sample())
+            if key == "delta":
+                files = {"p": dict(files["phone"], name="patch.lyd", mirror=s.MIRROR + "/v0.6.1/patch.lyd")}
+            s.sync("v0.6.1", files)
+            self.assertEqual([call.args[2] for call in send.call_args_list], [s.LEGACY_CNB, s.CNB])
+            old = send.call_args_list[0].args[1]
+            for k, f in files.items():
+                self.assertEqual(old[k], dict(f, mirror=f"{s.LEGACY_MIRROR}/v0.6.1/{f['name']}"))
+            self.assertEqual(send.call_args.args[1], files)
+
+    @patch.dict(s.os.environ, {"CNB_RELEASE_TOKEN": "old", "CNB_APPS_RELEASE_TOKEN": "new"})
     @patch.object(s, "build_opener")
-    def test_cnb_pagination_and_empty_delete_response(self, opener):
-        request = opener.return_value.open
-        request.return_value.__enter__.return_value.read.return_value = b"[]"
-        self.assertEqual(retain.releases(), [])
-        self.assertTrue(request.call_args.args[0].full_url.startswith(s.CNB + "?page=1&"))
-        request.return_value.__enter__.return_value.read.return_value = b"OK"
-        s.api(s.CNB + "/123", method="DELETE")
-        self.assertEqual(request.call_args.args[0].get_method(), "DELETE")
-        with self.assertRaises(ValueError):
-            s.api(s.CNB + ".example/path")
+    def test_isolated_auth_and_no_delete(self, opener):
+        client = opener.return_value.open
+        client.return_value.__enter__.return_value.read.return_value = b"[]"
+        for endpoint, value in [(s.CNB, "new"), (s.LEGACY_CNB, "old")]:
+            self.assertEqual(retain.releases(endpoint), [])
+            req = client.call_args.args[0]
+            self.assertEqual(req.get_header("Authorization"), "Bearer " + value)
+            self.assertTrue(req.full_url.startswith(endpoint + "?page=1&"))
+            with self.assertRaises(ValueError):
+                s.api(endpoint + "/123", method="DELETE")
+            with self.assertRaises(ValueError):
+                s.api(endpoint + ".example/path")
 
-    def setUp(self):
-        self.gh = sample()
-        self.html = s.render(template(), s.packages(self.gh))
-        self.rows = [dict(tag_name=f"v0.6.{k}", id=str(k+10), published_at=f"2026-01-0{k+2}T00:00:00Z",
-                          draft=False, prerelease=False, is_latest=(k == 1),
-                          assets=[dict(name=a["name"], size=a["size"], hash_algo="sha256",
-                                       hash_value="a" * 64) for a in self.gh["assets"][:3]])
-                     for k in range(5)]
-        self.rows[1]["published_at"] = "2026-01-08T00:00:00Z"
-        self.removed = []
+    @patch.object(s, "api")
+    def test_audit_compares_both_histories(self, api):
+        release = sample()
+        row = dict(tag_name="v0.6.1", id="11", draft=False, prerelease=False,
+                   published_at="2026-01-01T00:00:00Z",
+                   assets=[dict(name=f["name"], size=f["size"], hash_algo="sha256",
+                                hash_value=f["sha256"]) for f in s.packages(release).values()])
+        api.side_effect = [[row], [row], release, row, row]
+        retain.run()
+        self.assertTrue(all(len(call.args) == 1 and not call.kwargs for call in api.call_args_list))
+        for bad in (dict(row, tag_name="v0.6.2"), dict(row, assets=row["assets"][:-1])):
+            api.side_effect = [[row], [bad]]
+            with self.assertRaises(ValueError):
+                retain.run()
+        partial = dict(row, assets=row["assets"][:-1])
+        api.side_effect = [[partial], [partial], release, partial]
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            retain.run()
 
-    def api(self, url, data=None, method=None):
-        if url.startswith(s.CNB + "?"):
-            return list(self.rows)
-        if url == s.CNB + "/latest":
-            return next(r for r in self.rows if r["is_latest"])
-        if url == s.GH + "/releases/latest":
-            return self.gh
-        if url.startswith(s.GH + "/releases/tags/"):
-            return dict(self.gh, tag_name=url.split("/")[-1])
-        self.assertTrue(url.startswith(s.CNB + "/"))
-        row = next(r for r in self.rows if r["id"] == url.split("/")[-1])
-        if method:
-            self.assertEqual(method, "DELETE")
-            self.removed.append(row["tag_name"])
-            self.rows.remove(row)
-        return row
-
-    def execute(self, apply=True, extra=()):
-        with patch.object(s, "api", side_effect=self.api), patch.object(
-                retain, "published", return_value=(self.html, retain.linked_tags(self.html) | set(extra))):
-            retain.run(apply)
-
-    def test_keep_by_publication_time_dry_run_and_retry(self):
-        self.rows.extend([dict(self.rows[0], id="28", draft=True), dict(self.rows[0], id="29", prerelease=True)])
-        self.execute(False)
-        self.assertFalse(self.removed)
-        self.execute()
-        self.execute()
-        self.assertEqual(self.removed, ["v0.6.0", "v0.6.2"])
-        self.assertEqual(len(self.rows), 5)
-
-    def test_live_watch_link_defers_pruning(self):
-        self.execute(extra=["v0.6.0"])
-        self.assertEqual(self.removed, ["v0.6.2"])
-
-    def test_missing_backup_blocks_entire_plan(self):
-        self.rows[2]["assets"][0]["hash_value"] = "b"*64
-        with self.assertRaisesRegex(ValueError, "backup"):
-            self.execute()
-        self.assertFalse(self.removed)
-
-    def test_missing_delta_or_watch_blocks_pruning(self):
-        name = "LaiYingDe-Android-0.6.1-from-" + "a"*64 + ".lyd"
-        self.gh["assets"].append(dict(self.gh["assets"][0], name=name, size=123))
-        with self.assertRaisesRegex(ValueError, "incomplete CNB mirror"):
-            self.execute()
-        self.gh["assets"].pop()
-        self.rows[1]["assets"].pop(1)
-        with self.assertRaisesRegex(ValueError, "incomplete CNB mirror"):
-            self.execute()
-        self.assertFalse(self.removed)
-
-    def test_concurrent_release_change_blocks_deletion(self):
-        with patch.object(retain, "check_latest", side_effect=["before", "after"]):
-            with self.assertRaisesRegex(RuntimeError, "changed"):
-                self.execute()
-        self.assertFalse(self.removed)
+    def test_file_and_byte_labels_follow_version(self):
+        html = template()
+        for device in s.PACKAGES:
+            html = html.replace(f'data-size="{device}">old</span>',
+                                f'data-size="{device}">old</span><small>old</small>', 1)
+            html = html.replace(f'data-version="{device}">old</span>',
+                                f'data-version="{device}">old</span></strong><small>old</small>', 1)
+        rendered = s.render(html, s.packages(sample()))
+        self.assertIn("<small>LaiYingDe-Android-0.6.1.apk</small>", rendered)
+        self.assertEqual(3, rendered.count("<small>36,032 字节</small>"))
 
     def test_rehome_verified_wrist_without_changing_fallback(self):
         new = sample()
         new["tag_name"] = "v0.6.7"
         new["assets"].pop(1)
+        self.gh = sample()
+        self.html = s.render(template(), s.packages(self.gh))
         with patch.object(s, "api", return_value=self.gh):
             files = s.site_packages(new, self.html)
             self.assertIn("/v0.6.7/LaiYingDe-Android-Watch-0.5.2.apk", files["wrist"]["mirror"])

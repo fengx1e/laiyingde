@@ -109,7 +109,7 @@ async function loadRelease() {
       const url = new URL(src);
       const watch = device === 'vela';
       const ext = watch ? 'rpk' : 'apk';
-      if (url.origin !== 'https://cnb.cool' || !url.pathname.startsWith('/laiyingde/downloads/-/releases/download/') || !url.pathname.endsWith('.' + ext)) continue;
+      if (url.origin !== 'https://cnb.cool' || !url.pathname.startsWith('/fengxie-apps/laiyingde/-/releases/download/') || !url.pathname.endsWith('.' + ext)) continue;
       link.href = url.href;
       link.textContent = device === 'wrist' ? '下载手表 APK' : watch ? '下载 RPK' : '下载手机 APK';
       if (watch) document.querySelector('[data-filename]').textContent = url.pathname.split('/').pop();
